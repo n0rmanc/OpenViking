@@ -146,10 +146,25 @@ async def write_stored_links(
             file_links.setdefault(link.to_uri, {"links": [], "backlinks": []})
             file_links[link.to_uri]["backlinks"].append(link)
 
+    def render_links(mf: MemoryFile, groups: Dict[str, List[StoredLink]]) -> str:
+        if groups["links"]:
+            mf.links = merge_links(mf.links, [link.model_dump() for link in groups["links"]])
+        if groups["backlinks"]:
+            mf.backlinks = merge_links(
+                mf.backlinks, [link.model_dump() for link in groups["backlinks"]]
+            )
+        current_trace_id = get_trace_id()
+        if current_trace_id:
+            mf.extra_fields["last_update_trace_id"] = current_trace_id
+        bump_memory_version(mf)
+        return _write_linked_memory(mf)
+
+    coverage_error = "does not cover the requested operation"
     updated_uris: List[str] = []
     for uri, link_groups in file_links.items():
         if is_static_agent_memory(uri):
             continue
+        lease_coverage_fallback = False
         try:
             mf = (read_file_contents or {}).get(uri)
             if mf is None:
@@ -167,24 +182,43 @@ async def write_stored_links(
                     logger.debug("memory links skipped; target empty uri=%s", safe_uri_for_log(uri))
                     continue
                 mf = MemoryFileUtils.read(content, uri=uri)
-            if link_groups["links"]:
-                mf.links = merge_links(mf.links, [l.model_dump() for l in link_groups["links"]])
-            if link_groups["backlinks"]:
-                mf.backlinks = merge_links(
-                    mf.backlinks, [l.model_dump() for l in link_groups["backlinks"]]
+            payload = render_links(mf, link_groups)
+            try:
+                await viking_fs.write_file(uri, payload, ctx=ctx, lease_ref=lease_ref)
+            except Exception as e:
+                if coverage_error not in str(e):
+                    raise
+                lease_coverage_fallback = True
+                agfs = getattr(viking_fs, "_async_agfs", None)
+                acquire_exact = getattr(agfs, "pathlock_acquire_exact", None)
+                release = getattr(agfs, "pathlock_release", None)
+                uri_to_path = getattr(viking_fs, "_uri_to_path", None)
+                if (
+                    lease_ref is None
+                    or not callable(acquire_exact)
+                    or not callable(release)
+                    or not callable(uri_to_path)
+                ):
+                    raise
+                child_lease = await acquire_exact(
+                    uri_to_path(uri, ctx=ctx),
+                    owner_lease_ref=lease_ref,
                 )
-            current_trace_id = get_trace_id()
-            if current_trace_id:
-                mf.extra_fields["last_update_trace_id"] = current_trace_id
-            bump_memory_version(mf)
-            await viking_fs.write_file(
-                uri,
-                _write_linked_memory(mf),
-                ctx=ctx,
-                lease_ref=lease_ref,
-            )
+                try:
+                    # The first read was outside this lease. Preserve concurrent endpoint edits.
+                    latest = await viking_fs.read_file(uri, ctx=ctx)
+                    if not latest:
+                        continue
+                    refreshed = MemoryFileUtils.read(latest, uri=uri)
+                    await viking_fs.write_file(
+                        uri, render_links(refreshed, link_groups), ctx=ctx, lease_ref=child_lease
+                    )
+                finally:
+                    await release(child_lease)
             updated_uris.append(uri)
         except Exception as e:
+            if lease_coverage_fallback or coverage_error in str(e):
+                raise
             logger.debug(
                 "memory operation failed stage=%s error_type=%s",
                 "write_stored_links",
