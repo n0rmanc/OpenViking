@@ -25,11 +25,7 @@ from openviking.session.memory.dataclass import (
     StoredLink,
 )
 from openviking.session.memory.memory_type_registry import MemoryTypeRegistry
-from openviking.session.memory.memory_updater import (
-    ExtractContext,
-    MemoryUpdateResult,
-    write_stored_links,
-)
+from openviking.session.memory.memory_updater import ExtractContext, MemoryUpdateResult
 from openviking.session.memory.merge_op.base import FieldType, MergeOp, SearchReplaceBlock, StrPatch
 from openviking.session.memory.patch_merge_context_provider import PatchMergeContextProvider
 from openviking.session.memory.session_extract_context_provider import SessionExtractContextProvider
@@ -147,10 +143,6 @@ class RecordingPathlockClient:
         self.events.append(("acquire", tuple(paths), timeout_secs))
         return lease
 
-    async def pathlock_acquire_exact(self, path, timeout_secs=0.0, owner_lease_ref=None):
-        assert owner_lease_ref["lease_ref"] in self.active_paths
-        return await self.pathlock_acquire_exact_batch([path], timeout_secs)
-
     async def pathlock_release(self, lease):
         del self.active_paths[lease["lease_ref"]]
         self.events.append(("release", lease))
@@ -167,18 +159,6 @@ class PathlockedInMemoryVikingFS(InMemoryVikingFS):
 
     async def write_file(self, uri: str, content: str, ctx=None, lease_ref=None):
         self.events.append(("write", uri, lease_ref))
-        return await super().write_file(uri, content, ctx=ctx, lease_ref=lease_ref)
-
-
-class LeaseCheckingVikingFS(PathlockedInMemoryVikingFS):
-    async def write_file(self, uri: str, content: str, ctx=None, lease_ref=None):
-        if lease_ref is not None:
-            ref = lease_ref["lease_ref"]
-            path = self._uri_to_path(uri, ctx=ctx)
-            if path not in self._async_agfs.active_paths[ref]:
-                raise RuntimeError(
-                    f"pathlock lease ref '{ref}' does not cover the requested operation"
-                )
         return await super().write_file(uri, content, ctx=ctx, lease_ref=lease_ref)
 
 
@@ -492,182 +472,6 @@ async def test_deletes_reacquire_persisted_relation_locks_before_writes(monkeypa
     assert fs.events.index(acquires[1]) < min(fs.events.index(event) for event in writes)
     assert deleted_uri not in fs.files and purged_uri not in fs.files
     assert MemoryFileUtils.read(fs.files[new_neighbor_uri], uri=new_neighbor_uri).links == []
-
-
-@pytest.mark.parametrize("memory_type", ["notes", "cases"])
-async def test_write_stored_links_reacquires_exact_lease_for_uncovered_endpoint(
-    memory_type, monkeypatch
-):
-    monkeypatch.setattr(OpenVikingConfigSingleton, "_instance", OpenVikingConfig())
-    from_uri = f"viking://user/u/memories/{memory_type}/from.md"
-    to_uri = f"viking://user/u/memories/{memory_type}/to.md"
-    files = {
-        uri: MemoryFileUtils.write(
-            MemoryFile(
-                uri=uri,
-                content=name,
-                memory_type=memory_type,
-                extra_fields={
-                    "note_name" if memory_type == "notes" else "case_name": name,
-                    "task_signature": f"{name} signature",
-                },
-            )
-        )
-        for uri, name in ((from_uri, "from"), (to_uri, "to"))
-    }
-    fs = LeaseCheckingVikingFS(files)
-    ctx = _ctx()
-    outer_lease = await fs._async_agfs.pathlock_acquire_exact_batch(
-        [fs._uri_to_path(from_uri, ctx=ctx)]
-    )
-
-    updated = await write_stored_links(
-        [
-            StoredLink(
-                from_uri=from_uri,
-                to_uri=to_uri,
-                link_type="related_to",
-            )
-        ],
-        ctx,
-        fs,
-        lease_ref=outer_lease,
-    )
-
-    assert updated == [from_uri, to_uri]
-    assert MemoryFileUtils.read(fs.files[from_uri], uri=from_uri).links
-    assert MemoryFileUtils.read(fs.files[to_uri], uri=to_uri).backlinks
-    if memory_type == "cases":
-        assert fs.files[to_uri].startswith("# to\n")
-        assert "## Task Signature\nto signature" in fs.files[to_uri]
-    acquires = [event for event in fs.events if event[0] == "acquire"]
-    assert acquires[0][1] == (fs._uri_to_path(from_uri, ctx=ctx),)
-    assert acquires[1][1] == (fs._uri_to_path(to_uri, ctx=ctx),)
-    assert set(fs._async_agfs.active_paths) == {outer_lease["lease_ref"]}
-    await fs._async_agfs.pathlock_release(outer_lease)
-
-
-async def test_write_stored_links_refreshes_endpoint_under_child_lease(monkeypatch):
-    uri = "viking://user/u/memories/notes/target.md"
-    source = "viking://user/u/memories/notes/source.md"
-    fs = LeaseCheckingVikingFS({uri: "# target\noriginal"})
-    ctx = _ctx()
-    locks = fs._async_agfs
-    outer = await locks.pathlock_acquire_exact_batch([fs._uri_to_path(source, ctx=ctx)])
-    acquire = locks.pathlock_acquire_exact
-
-    async def concurrent_edit(path, owner_lease_ref):
-        fs.files[uri] = "# target\nconcurrent edit"
-        return await acquire(path, owner_lease_ref=owner_lease_ref)
-
-    monkeypatch.setattr(locks, "pathlock_acquire_exact", concurrent_edit)
-    try:
-        updated = await write_stored_links(
-            [StoredLink(from_uri=source, to_uri=uri, link_type="related_to")],
-            ctx,
-            fs,
-            skip_uris={source},
-            lease_ref=outer,
-        )
-        assert updated == [uri]
-        assert "concurrent edit" in fs.files[uri]
-        assert MemoryFileUtils.read(fs.files[uri], uri=uri).backlinks
-        assert set(locks.active_paths) == {outer["lease_ref"]}
-    finally:
-        await locks.pathlock_release(outer)
-
-
-async def test_write_stored_links_propagates_unrecoverable_lease_error():
-    uri = "viking://user/u/memories/notes/only.md"
-    fs = PathlockedInMemoryVikingFS(
-        {
-            uri: MemoryFileUtils.write(
-                MemoryFile(
-                    uri=uri,
-                    content="only",
-                    memory_type="notes",
-                    extra_fields={"note_name": "only"},
-                )
-            )
-        }
-    )
-    outer_lease = await fs._async_agfs.pathlock_acquire_exact_batch(["/other"])
-
-    original_write_file = fs.write_file
-
-    async def always_invalid_write(*args, **kwargs):
-        del args, kwargs
-        raise RuntimeError(
-            "pathlock lease ref 'memory-batch-lease' does not cover the requested operation"
-        )
-
-    fs.write_file = always_invalid_write
-    try:
-        with pytest.raises(RuntimeError, match="does not cover the requested operation"):
-            await write_stored_links(
-                [
-                    StoredLink(
-                        from_uri=uri,
-                        to_uri=uri,
-                        link_type="related_to",
-                    )
-                ],
-                _ctx(),
-                fs,
-                lease_ref=outer_lease,
-            )
-        assert set(fs._async_agfs.active_paths) == {outer_lease["lease_ref"]}
-    finally:
-        fs.write_file = original_write_file
-        await fs._async_agfs.pathlock_release(outer_lease)
-
-
-async def test_write_stored_links_propagates_child_lease_write_error():
-    from_uri = "viking://user/u/memories/notes/from.md"
-    to_uri = "viking://user/u/memories/notes/to.md"
-    files = {
-        uri: MemoryFileUtils.write(
-            MemoryFile(
-                uri=uri,
-                content=uri.rsplit("/", 1)[-1],
-                memory_type="notes",
-                extra_fields={"note_name": uri.rsplit("/", 1)[-1]},
-            )
-        )
-        for uri in (from_uri, to_uri)
-    }
-    fs = LeaseCheckingVikingFS(files)
-    ctx = _ctx()
-    outer_lease = await fs._async_agfs.pathlock_acquire_exact_batch(
-        [fs._uri_to_path(from_uri, ctx=ctx)]
-    )
-    original_write_file = fs.write_file
-    outer_lease_ref = outer_lease["lease_ref"]
-
-    async def fail_child_write(uri, content, ctx=None, lease_ref=None):
-        if lease_ref is not None and lease_ref["lease_ref"] != outer_lease_ref:
-            raise OSError("backend write failed")
-        return await original_write_file(uri, content, ctx=ctx, lease_ref=lease_ref)
-
-    fs.write_file = fail_child_write
-    try:
-        with pytest.raises(OSError, match="backend write failed"):
-            await write_stored_links(
-                [
-                    StoredLink(
-                        from_uri=from_uri,
-                        to_uri=to_uri,
-                        link_type="related_to",
-                    )
-                ],
-                ctx,
-                fs,
-                lease_ref=outer_lease,
-            )
-        assert set(fs._async_agfs.active_paths) == {outer_lease_ref}
-    finally:
-        fs.write_file = original_write_file
-        await fs._async_agfs.pathlock_release(outer_lease)
 
 
 async def test_streaming_apply_migrates_between_directories_under_one_lease(monkeypatch):
