@@ -5,7 +5,7 @@ use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ragfs::core::{ConfigValue, FileSystem, PluginConfig, WriteFlag};
+use ragfs::core::{ConfigValue, Error, FileSystem, PluginConfig, WriteFlag};
 use ragfs::lock::{MemoryPathLockProvider, PathLockConfig, PathLockManager};
 use ragfs::plugins::s3fs::S3FileSystem;
 
@@ -79,6 +79,14 @@ async fn pathlock_accepts_s3_implicit_directory_after_negative_stat_cache() {
         fs.stat(parent).await.is_err(),
         "negative parent stat remains cached before mkdir"
     );
+
+    // The current PathLock provider can acquire a lock without calling mkdir.
+    // Exercise the negative-cache invalidation directly, not just lock success.
+    assert!(matches!(
+        fs.mkdir(parent, 0o755).await,
+        Err(Error::AlreadyExists(_))
+    ));
+    assert!(fs.stat(parent).await.expect("refresh parent stat").is_dir);
 
     let manager = PathLockManager::new(
         fs.clone(),
